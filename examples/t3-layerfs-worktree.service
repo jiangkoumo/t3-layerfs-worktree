@@ -1,0 +1,12 @@
+[Unit]
+Description=T3 LayerFS worktree mount watcher
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/t3-lfs-worktree watch --interval 1
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,30 @@
+{
+  "defaultThreadEnvMode": "worktree",
+  "worktreeLayout": {
+    "create": "t3-lfs-worktree create",
+    "remove": "t3-lfs-worktree remove"
+  },
+  "scripts": [
+    {
+      "name": "LayerFS settle snapshot",
+      "command": "t3-lfs-worktree settle",
+      "icon": "build",
+      "runOnSettle": true
+    },
+    {
+      "name": "LayerFS snapshot",
+      "command": "t3-lfs-worktree snapshot",
+      "icon": "play"
+    },
+    {
+      "name": "LayerFS history",
+      "command": "t3-lfs-worktree history",
+      "icon": "debug"
+    },
+    {
+      "name": "LayerFS status",
+      "command": "t3-lfs-worktree status",
+      "icon": "test"
+    }
+  ]
+}

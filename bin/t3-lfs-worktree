@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Thin CLI entrypoint for t3-layerfs-worktree v2."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+
+def _bootstrap() -> None:
+    repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+
+if __name__ == "__main__":
+    _bootstrap()
+    from t3_lfs_worktree.cli import main
+
+    raise SystemExit(main())
