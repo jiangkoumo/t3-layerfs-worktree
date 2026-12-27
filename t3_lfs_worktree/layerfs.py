@@ -465,10 +465,26 @@ def _pos_int(val: Any) -> int | None:
     return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else None
 
 
+def _live_daemon_workspaces(lfs: Any, store: str) -> int | None:
+    """Read live per-store daemon capacity from <home>/sandbox/host/daemon/<store>/record.json."""
+    if not isinstance(store, str) or store in (".", "..") or not _MACHINE_NAME_RE.fullmatch(store):
+        return None
+    try:
+        daemons_root = os.path.join(layerfs_home(lfs), "sandbox", "host", "daemon")
+        rec_path = os.path.join(daemons_root, store, "record.json")
+        if not path_is_within(daemons_root, rec_path) or not path_is_within(daemons_root, real(rec_path)):
+            return None
+        with open(rec_path, "r", encoding="utf-8") as fh:
+            rec = json.load(fh)
+        return _pos_int(rec.get("workspaces")) if isinstance(rec, dict) else None
+    except (AppError, Refusal, OSError, ValueError):
+        return None
+
+
 def host_workspace_capacity(
     lfs: Any, machine_name: str, *, store: str | None = None, machines: list[dict[str, Any]] | None = None, sandbox: dict[str, Any] | None = None
 ) -> int | None:
-    """Resolve host machine workspace capacity via machine_list -> sandbox_get -> record.json."""
+    """Resolve host machine workspace capacity via machine_list -> live daemon / sandbox_get -> record.json."""
     if not isinstance(machine_name, str) or machine_name in (".", "..") or not _MACHINE_NAME_RE.fullmatch(machine_name):
         return None
     try: m_list = lfs.machine_list() if machines is None else machines
@@ -481,8 +497,13 @@ def host_workspace_capacity(
     if isinstance(sb, dict) and (not sb.get("machine") or sb.get("machine") == machine_name):
         if store:
             for d in sb.get("daemons") or ():
-                if isinstance(d, dict) and d.get("store") == store and (cap := _pos_int(d.get("workspaces"))) is not None:
-                    return cap
+                if isinstance(d, dict) and d.get("store") == store:
+                    if d.get("ended") is True:
+                        break
+                    if (live_cap := _live_daemon_workspaces(lfs, store)) is not None:
+                        return live_cap
+                    if (cap := _pos_int(d.get("workspaces"))) is not None:
+                        return cap
         if (cap := _pos_int(sb.get("workspace_capacity"))) is not None:
             return cap
     try:

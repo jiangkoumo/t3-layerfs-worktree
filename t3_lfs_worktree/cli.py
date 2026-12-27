@@ -24,7 +24,7 @@ from .lifecycle import (
     remove_layout_root, resolve_layout_plan, restore_layout, settle_layouts, snapshot_layouts,
     sync_main_locked,
 )
-from .ops import doctor_report, gc_state, install_tool, status_report, upgrade_runtime
+from .ops import DEFAULT_UPGRADE_STOP_TIMEOUT, doctor_report, gc_state, install_tool, status_report, upgrade_runtime
 from .watch import watch_loop
 
 
@@ -203,6 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("upgrade", help="Atomically switch LayerFS runtime and upgrade stores")
     p.add_argument("--to", required=True, help="Target LayerFS runtime directory")
+    p.add_argument("--stop-timeout", type=float, default=DEFAULT_UPGRADE_STOP_TIMEOUT, help=f"Seconds to wait for host daemons to idle-exit (default {int(DEFAULT_UPGRADE_STOP_TIMEOUT)})")
     p.add_argument("--json", action="store_true", help="Output JSON")
 
     ao = sub.add_parser("auto-onboard", help="Manage read-only T3 project auto-onboard discovery")
@@ -308,7 +309,7 @@ def _dispatch(args: argparse.Namespace) -> tuple[dict[str, Any] | None, int]:
     if cmd == "gc":
         return gc_state(compact=bool(args.compact)), 0
     if cmd == "upgrade":
-        return upgrade_runtime(args.to), 0
+        return upgrade_runtime(args.to, stop_timeout=args.stop_timeout), 0
     if cmd == "auto-onboard":
         paths, act = Paths(), args.auto_onboard_action
         if act == "status": return auto_onboard_status(paths), 0

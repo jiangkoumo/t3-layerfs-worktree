@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib, fcntl, inspect, os, platform, plistlib, re, resource, shutil, stat, sys, tempfile, time
+import contextlib, fcntl, inspect, json, os, platform, plistlib, re, resource, shutil, stat, sys, tempfile, time
 from pathlib import Path
 from typing import Any, Callable
 
-from .automation import auto_baseline_status, auto_onboard_status
+from .automation import AUTO_ONBOARD_CONFIG_FILE, auto_baseline_status, auto_onboard_status
 from .baseline import baseline_status
 from .config import (
     INSTALL_COMMAND_NAME, LAUNCHD_LABEL, LAUNCH_AGENT_NAME, SYSTEMD_UNIT_NAME, TMP_DIR_PREFIXES,
@@ -39,7 +39,26 @@ _RECEIPT_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _JOURNALED_TMP_PREFIXES = ("tsync-", "bsync-")
 _OWNED_TMP_PREFIXES = TMP_DIR_PREFIXES + ("baseline-export-", "baseline-idx-", ".t3-lfs-")
 DEFAULT_TMP_MIN_AGE_SECONDS = 3600.0
+DEFAULT_UPGRADE_STOP_TIMEOUT = 95.0
 _EXCLUDE_META_MARKER = "# t3-lfs-worktree: no-trailing-newline"
+_STORE_DIR_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _resolve_store_dir(home: str, store: str) -> str:
+    """Resolve LayerFS store directory under <home>/store/<store> (with legacy <home>/stores/<store> fallback)."""
+    if not isinstance(store, str) or store in (".", "..") or not _STORE_DIR_NAME_RE.fullmatch(store):
+        raise AppError(f"invalid LayerFS store name for backup: {store!r}")
+    real_home = real(home)
+    for parent_name in ("store", "stores"):
+        parent_dir = os.path.join(home, parent_name)
+        candidate = os.path.join(parent_dir, store)
+        if os.path.lexists(candidate):
+            if os.path.islink(parent_dir) or os.path.islink(candidate) or not os.path.isdir(candidate):
+                raise AppError(f"store directory is not a real directory for backup: {candidate}")
+            if not path_is_within(home, candidate) or not path_is_within(real_home, real(candidate)):
+                raise AppError(f"store directory escapes LayerFS home: {candidate}")
+            return candidate
+    raise AppError(f"store directory does not exist for backup: {os.path.join(home, 'store', store)}")
 
 
 def _mounts(provider: MountsProvider | None) -> dict[str, dict[str, str]]: return provider() if provider is not None else parse_mountinfo()
@@ -552,7 +571,7 @@ def _restore_store_backups(backups: list[tuple[str, str]]) -> None:
             raise
 
 
-def upgrade_runtime(target_runtime: str, *, paths: Paths | None = None, lfs_factory: Callable[[dict[str, Any]], Any] = LayerFS, mounts_provider: MountsProvider | None = None, stop_timeout: float = 30.0) -> dict[str, Any]:
+def upgrade_runtime(target_runtime: str, *, paths: Paths | None = None, lfs_factory: Callable[[dict[str, Any]], Any] = LayerFS, mounts_provider: MountsProvider | None = None, stop_timeout: float = DEFAULT_UPGRADE_STOP_TIMEOUT) -> dict[str, Any]:
     """Atomically upgrade LayerFS runtime: snapshot -> unmount -> idle -> backup -> upgrade -> remount."""
     rpaths = paths or Paths(); init_logging(rpaths); require_no_maintenance(rpaths, "upgrade")
     if not isinstance(target_runtime, str) or not target_runtime.strip(): raise AppError("target_runtime must be a non-empty directory path")
@@ -650,8 +669,7 @@ def upgrade_runtime(target_runtime: str, *, paths: Paths | None = None, lfs_fact
     try:
         backup_root.mkdir(parents=True, exist_ok=True); used_names: set[str] = set()
         for home, store, cfg, old_lfs in involved_stores:
-            src_store = os.path.join(home, "stores", store)
-            if not os.path.isdir(src_store) or os.path.islink(src_store): raise AppError(f"store directory does not exist for backup: {src_store}")
+            src_store = _resolve_store_dir(home, store)
             bname = store if store not in used_names else f"{store}-{path_id(home)}"
             used_names.add(bname); dst_store = backup_root / bname
             shutil.copytree(src_store, dst_store, symlinks=True); backups.append((src_store, str(dst_store))); backup_store_entries.append((store, cfg, old_lfs))
@@ -679,6 +697,17 @@ def upgrade_runtime(target_runtime: str, *, paths: Paths | None = None, lfs_fact
             attempted_new.append((cfg, new_lfs, rec, ws_box))
             remounted_out.append(_remount_receipt_atomic(cfg, new_lfs, rec, mounts_provider, on_mounted=ws_box.append))
     except BaseException as exc: _rollback(f"remount with new runtime failed: {exc}", restore_stores=True, restore_configs=True)
+
+    old_bins = {real(snap["layerfsBin"]) for _c, snap in orig_configs if isinstance(snap.get("layerfsBin"), str) and snap["layerfsBin"]}
+    ao_path = rpaths.root / AUTO_ONBOARD_CONFIG_FILE
+    if ao_path.is_file() and not ao_path.is_symlink():
+        try:
+            ao_raw = read_json(ao_path)
+            if isinstance(ao_raw, dict) and isinstance(ao_bin := ao_raw.get("layerfsBin"), str) and ao_bin and real(ao_bin) in old_bins:
+                ao_raw["layerfsBin"] = new_bin
+                write_text_atomic(ao_path, json.dumps(ao_raw, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        except (OSError, ValueError) as exc:
+            log("warn", f"failed to update {ao_path} layerfsBin after upgrade: {exc}")
 
     clear_maintenance(rpaths, plan_id)
     return {"status": "upgraded", "planId": plan_id, "targetRuntime": runtime_dir, "layerfsBin": new_bin, "upgradedStores": upgraded_stores, "backupRoot": str(backup_root), "backups": [{"storeDir": s, "backupDir": b} for s, b in backups], "remounted": remounted_out}

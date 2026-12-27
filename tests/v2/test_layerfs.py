@@ -339,6 +339,31 @@ class TestLayerFSPlatformAndClient(unittest.TestCase):
                 "daemons": [{"store": "v2mac", "workspaces": 32, "ended": False}],
             }
             self.assertEqual(host_workspace_capacity(fake, "macos-host", store="v2mac", sandbox=sb), 32)
+            # Layer 2a-live: live sandbox/host/daemon/<store>/record.json overrides stale sandbox/host/record.json cache
+            live_daemon_rec = lfs_home / "sandbox" / "host" / "daemon" / "v2mac" / "record.json"
+            live_daemon_rec.parent.mkdir(parents=True, exist_ok=True)
+            live_daemon_rec.write_text(json.dumps({"store": "v2mac", "workspaces": 64}), encoding="utf-8")
+            sb_stale = {
+                "machine": "macos-host",
+                "workspace_capacity": 64,
+                "daemons": [{"store": "v2mac", "workspaces": 16, "started": True, "ended": False}],
+            }
+            self.assertEqual(host_workspace_capacity(fake, "macos-host", store="v2mac", sandbox=sb_stale), 64)
+            # Layer 2a-ended: ended daemon entry is skipped so top-level workspace_capacity wins
+            live_daemon_rec.write_text(json.dumps({"store": "v2mac", "workspaces": 16}), encoding="utf-8")
+            sb_ended = {
+                "machine": "macos-host",
+                "workspace_capacity": 64,
+                "daemons": [{"store": "v2mac", "workspaces": 16, "started": True, "ended": True}],
+            }
+            self.assertEqual(host_workspace_capacity(fake, "macos-host", store="v2mac", sandbox=sb_ended), 64)
+            # Symlinked daemon record escaping <home>/sandbox/host/daemon is ignored safely
+            escape_daemon_rec = env.root / "escape-daemon-record.json"
+            escape_daemon_rec.write_text(json.dumps({"workspaces": 128}), encoding="utf-8")
+            live_daemon_rec.unlink()
+            os.symlink(str(escape_daemon_rec), str(live_daemon_rec))
+            self.assertEqual(host_workspace_capacity(fake, "macos-host", store="v2mac", sandbox=sb_stale), 16)
+            live_daemon_rec.unlink()
             # Layer 2b: non-matching store falls back to top-level workspace_capacity
             self.assertEqual(host_workspace_capacity(fake, "macos-host", store="other", sandbox=sb), 48)
             # Layer 2c: sandbox for different machine is ignored -> falls back to record.json (64)

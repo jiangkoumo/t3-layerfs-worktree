@@ -31,21 +31,22 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 class _UpgradeFakeLayerFS(MountingFakeLayerFS):
     """MountingFakeLayerFS with real store dir under home and daemon auto-stop toggle."""
 
-    def __init__(self, *, home: str, initial_workspaces_capacity: int = 16, auto_stop_daemon: bool = True) -> None:
+    def __init__(self, *, home: str, initial_workspaces_capacity: int = 16, auto_stop_daemon: bool = True, store_parent: str = "store") -> None:
         super().__init__(home=home, initial_workspaces_capacity=initial_workspaces_capacity)
         self.auto_stop_daemon = auto_stop_daemon
+        self.store_parent = store_parent
         self.upgraded_stores: list[str] = []
 
     def store_create(self, store: str) -> Any:
         res = super().store_create(store)
-        sdir = Path(self.home_path) / "stores" / store
+        sdir = Path(self.home_path) / self.store_parent / store
         sdir.mkdir(parents=True, exist_ok=True)
         (sdir / "store.sqlite").write_text("v1-store-data", encoding="utf-8")
         return res
 
     def project_init(self, project: str, folder: str, timeout: float = 3600.0) -> Any:
         store = self._store_for_project(project)
-        sdir = Path(self.home_path) / "stores" / store
+        sdir = Path(self.home_path) / self.store_parent / store
         sdir.mkdir(parents=True, exist_ok=True)
         (sdir / "store.sqlite").write_text("v1-store-data", encoding="utf-8")
         return super().project_init(project, folder, timeout=timeout)
@@ -62,7 +63,7 @@ class _UpgradeFakeLayerFS(MountingFakeLayerFS):
 
     def store_upgrade(self, store: str) -> dict[str, Any]:
         self.upgraded_stores.append(store)
-        sdir = Path(self.home_path) / "stores" / store
+        sdir = Path(self.home_path) / self.store_parent / store
         if sdir.is_dir():
             (sdir / "store.sqlite").write_text("v2-upgraded-store-data", encoding="utf-8")
         return super().store_upgrade(store)
@@ -325,7 +326,7 @@ class TestOpsV2(unittest.TestCase):
             _repo, cfg, lfs, wt = self._setup_repo_and_wt(env, name="upfail", cargo=False, external_dirs=[])
             orig_bin = cfg["layerfsBin"]
             rt = _make_runtime_dir(env.root, "rt-v2")
-            store_file = Path(lfs.home_path) / "stores" / cfg["store"] / "store.sqlite"
+            store_file = Path(lfs.home_path) / "store" / cfg["store"] / "store.sqlite"
 
             def corrupt_and_fail(store: str) -> dict[str, Any]:
                 store_file.write_text("CORRUPTED-HALF-UPGRADE", encoding="utf-8")
@@ -346,7 +347,7 @@ class TestOpsV2(unittest.TestCase):
             _repo, cfg, lfs, wt = self._setup_repo_and_wt(env, name="upp6", cargo=False, external_dirs=[])
             orig_bin = cfg["layerfsBin"]
             rt = _make_runtime_dir(env.root, "rt-v2")
-            store_file = Path(lfs.home_path) / "stores" / cfg["store"] / "store.sqlite"
+            store_file = Path(lfs.home_path) / "store" / cfg["store"] / "store.sqlite"
             calls = {"n": 0}
             orig_refresh = ops_mod.refresh_worktree_index
 
@@ -827,6 +828,42 @@ class TestOpsV2(unittest.TestCase):
                 rep_err = ops_mod.doctor_report(fix=True, paths=env.paths, lfs_factory=lambda _c: lfs, mounts_provider=lfs.mounts_provider)
             self.assertFalse(rep_err["ok"])
             self.assertTrue(any(i["code"] == "machine_check_failed" for i in rep_err["issues"]))
+
+
+    def test_upgrade_default_timeout_singular_and_legacy_store_dir_and_auto_onboard_sync(self) -> None:
+        self.assertGreaterEqual(ops_mod.DEFAULT_UPGRADE_STOP_TIMEOUT, 90.0)
+        # 1. Real LayerFS singular <home>/store/<store> backup + auto-onboard.json layerfsBin sync
+        with TempStateEnv() as env:
+            assert env.paths is not None
+            _repo, cfg, lfs, _wt = self._setup_repo_and_wt(env, name="upao", cargo=False, external_dirs=[])
+            ao_path = env.paths.root / "auto-onboard.json"
+            ao_path.write_text(json.dumps({"version": 2, "enabled": True, "layerfsBin": cfg["layerfsBin"]}), encoding="utf-8")
+            rt = _make_runtime_dir(env.root, "rt-v201")
+            res = ops_mod.upgrade_runtime(str(rt), paths=env.paths, lfs_factory=lambda _c: lfs, mounts_provider=lfs.mounts_provider, stop_timeout=2.0)
+            self.assertEqual(res["status"], "upgraded")
+            self.assertEqual(Path(res["backups"][0]["storeDir"]), Path(lfs.home_path) / "store" / cfg["store"])
+            ao_after = json.loads(ao_path.read_text(encoding="utf-8"))
+            self.assertEqual(ao_after["layerfsBin"], res["layerfsBin"])
+
+            # Custom unrelated auto-onboard layerfsBin is left untouched on subsequent upgrade
+            ao_path.write_text(json.dumps({"version": 2, "enabled": True, "layerfsBin": "/custom/other/layerfs"}), encoding="utf-8")
+            rt2 = _make_runtime_dir(env.root, "rt-v202")
+            ops_mod.upgrade_runtime(str(rt2), paths=env.paths, lfs_factory=lambda _c: lfs, mounts_provider=lfs.mounts_provider, stop_timeout=2.0)
+            self.assertEqual(json.loads(ao_path.read_text(encoding="utf-8"))["layerfsBin"], "/custom/other/layerfs")
+
+        # 2. Legacy <home>/stores/<store> fallback still works
+        with TempStateEnv() as env:
+            assert env.paths is not None
+            repo = make_temp_git_repo(env.root, name="uplegacy", cargo=False)
+            lfs = _UpgradeFakeLayerFS(home=str(env.root / "lfs-home"), store_parent="stores")
+            lc.init_repo(
+                str(repo), "legstore/uplegacy", layerfs_bin="/fake/bin/layerfs",
+                layerfs_root=str(lfs.home_path), external_dirs=[], external_dirs_root=str(env.external_dirs_root),
+                lfs=lfs, paths=env.paths, mounts_provider=lfs.mounts_provider, sync_runner=_fake_sync_runner,
+            )
+            rt = _make_runtime_dir(env.root, "rt-leg")
+            res = ops_mod.upgrade_runtime(str(rt), paths=env.paths, lfs_factory=lambda _c: lfs, mounts_provider=lfs.mounts_provider, stop_timeout=2.0)
+            self.assertEqual(Path(res["backups"][0]["storeDir"]), Path(lfs.home_path) / "stores" / "legstore")
 
 
 if __name__ == "__main__":
