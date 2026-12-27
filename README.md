@@ -1,32 +1,57 @@
-# t3-layerfs-worktree (v2)
+# t3-layerfs-worktree
 
-让 T3 Code 的 `worktreeLayout` 在每个线程真实 git linked worktree 路径上透明挂载 LayerFS Workspace：不改 T3 Code 源码、不依赖容器/Sandbox，仅用 Python 标准库与平台原生挂载（macOS NFSv3 / Linux FUSE `--writeback`）。
+> **English** | **[中文](./README.zh-CN.md)**
 
-## 架构概览
+Instant, copy-on-write [LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs) worktrees for [T3 Code](https://github.com/pingdotgg/t3code) — zero T3 Code source patches, no Docker/containers, zero third-party Python dependencies.
 
-| 维度 | macOS | Linux |
+`t3-layerfs-worktree` hooks directly into T3 Code's native `worktreeLayout` (`t3.json`) so every worktree thread is backed by a deduplicated native LayerFS Workspace (macOS loopback NFSv3 / Linux FUSE `--writeback`) while remaining a normal git linked worktree.
+
+## Highlights
+
+- **Pure `t3.json` integration**: No patches or forks of T3 Code required; works with standard T3 Code `worktreeLayout` hooks.
+- **Massive disk savings across parallel threads**: Source trees share deduplicated LayerFS blocks; on macOS, Rust `target/` directories live on local APFS and seed new threads via zero-copy `cp -cR` (`clonefile`) baselines.
+- **Native host performance**: Linux uses FUSE `--writeback` with LayerFS branch baselines; macOS keeps build artifacts off loopback NFSv3 to avoid macOS XNU NFSv3 incremental linker races (`ld errno=17`) and slow writes.
+- **Resilient lifecycle & snapshots**: Resident mounts (`--workspaces 64`), crash-recovery `watch` daemon with `HEAD`-anchor verification, snapshot/history/restore/fork-snapshot, atomic LayerFS runtime upgrades, and optional read-only T3 project auto-onboarding.
+
+## Platform Architecture
+
+| Area | macOS | Linux |
 | --- | --- | --- |
-| 挂载协议 | LayerFS loopback NFSv3（不支持 `--writeback`） | LayerFS FUSE（默认开启 `--writeback`） |
-| 编译产物目录 | 外置到本地 APFS（`<externalDirsRoot>/<repoKey>/<wtId>/<dir>`）并在挂载内建符号链接；Rust 仓默认 `["target"]`，并在 `<git-common-dir>/info/exclude` 维护根锚定 `/target` 托管块 | 默认留在 FUSE 内（可用 `--external-dirs` 显式配置） |
-| 编译基线 (`baseline`) | 本地 APFS `cp -cR` clonefile 零拷贝基线（新建线程克隆基线 `target` 到独立 APFS 目录） | LayerFS Branch 基线（新建线程从基线分支 fork 并增量覆盖源码 diff） |
-| 挂载生命周期 | `--workspaces 64`（最高 256）常驻挂载至 `remove`；`settle` 仅执行一次 `workspace commit` 快照并记录 `lastSnapshotGitHead`，绝不卸载 | 同左 |
-| 进程与资源隔离 | 启动自动提升 `RLIMIT_NOFILE` 至 65536；LaunchAgent 配置 `SoftResourceLimits.NumberOfFiles=65536` 与 `AbandonProcessGroup=true` | `workspace mount` 自动经 `systemd-run --user --scope` 脱离调用方 cgroup |
-| 崩溃/重启恢复 (`watch`) | 自动重挂丢失/陈旧挂载；核对 `HEAD` 与 `lastSnapshotGitHead`，index 干净且无 merge/rebase 时安全 `git reset --hard HEAD`，否则标记冲突交用户处理；同步补建/改指外置符号链接（遇 NFS 实目录冲突绝不强删） | 同左 |
+| Mount backend | LayerFS loopback NFSv3 (`--writeback` unsupported) | LayerFS FUSE (`--writeback` enabled by default) |
+| Build artifacts (`externalDirs`) | Stored on local APFS (`<externalDirsRoot>/<repoKey>/<wtId>/<dir>`) and symlinked into the mount; Cargo repos auto-enable `["target"]` with a managed `/target` block in `<git-common-dir>/info/exclude` | Kept inside FUSE by default (configurable via `--external-dirs`) |
+| Compile baseline (`baseline`) | Local APFS `cp -cR` clonefile zero-copy baseline cloned into each new worktree's APFS dir | LayerFS Branch baseline forked per worktree with incremental tracked-file diff overlay |
+| Mount lifecycle | Resident mounts (`--workspaces 64`, up to 256) until `remove`; `settle` takes a snapshot and records `lastSnapshotGitHead` without unmounting | Same |
+| Process & FD isolation | Raises `RLIMIT_NOFILE` to 65536; LaunchAgent sets `SoftResourceLimits.NumberOfFiles=65536` and `AbandonProcessGroup=true` | Wraps `workspace mount` in `systemd-run --user --scope` so daemons survive service restarts |
+| Crash recovery (`watch`) | Remounts lost/stale workspaces, checks `HEAD` vs `lastSnapshotGitHead` (safely resets only when index is clean and no merge/rebase is active), and repairs external symlinks without ever deleting real directories | Same |
 
-默认命令安装路径为 `~/.local/bin/t3-lfs-worktree`，状态目录为 `~/.local/state/t3-layerfs-worktree/`（可用 `T3_LFS_STATE_DIR` 覆盖），外置目录根默认为 `~/.local/share/t3-layerfs-worktree/targets`（可用 `T3_LFS_EXTERNAL_DIRS_ROOT` 覆盖）。
+Default paths (all overridable):
+- Launcher: `~/.local/bin/t3-lfs-worktree`
+- State & logs: `~/.local/state/t3-layerfs-worktree/` (`T3_LFS_STATE_DIR`)
+- External APFS build dirs: `~/.local/share/t3-layerfs-worktree/targets` (`T3_LFS_EXTERNAL_DIRS_ROOT`)
 
-## 快速上手
+## Prerequisites
 
-### 1. 安装命令与常驻 `watch` 服务
+- **Python 3.10+** (standard library only) and **git**
+- **[LayerFS 2.0](https://github.com/Ephemeral-AI-Lab/layerfs)** CLI (`layerfs`) and matching host daemon (`layerfs-daemon`)
+- **macOS**: Homebrew GNU `rsync` (`brew install rsync`; macOS built-in `openrsync` is rejected)
+- **Linux**: FUSE + `systemd --user` (`systemd-run --user --scope` recommended)
+- Ensure `~/.local/bin` is in your shell and T3 Code `PATH`
 
-要求 Python 3、git、LayerFS 2.0 CLI 及匹配 host daemon；macOS 需安装 Homebrew GNU rsync（`brew install rsync`）。
+## Quick Start
+
+### 1. Clone and install
 
 ```bash
-./bin/t3-lfs-worktree install          # 默认软链到 ~/.local/bin/t3-lfs-worktree
-# 或 ./bin/t3-lfs-worktree install --copy  # 独立拷贝 t3_lfs_worktree 包至 ~/.local/share/t3-layerfs-worktree/pkg
+git clone https://github.com/jiangkoumo/t3-layerfs-worktree.git
+cd t3-layerfs-worktree
+
+./bin/t3-lfs-worktree install --copy
+# Or `./bin/t3-lfs-worktree install` to symlink directly to this checkout
 ```
 
-启用常驻 `watch` 服务：
+`install` installs `~/.local/bin/t3-lfs-worktree` and generates the platform `watch` service unit.
+
+### 2. Enable the background `watch` daemon
 
 ```bash
 # macOS
@@ -37,7 +62,9 @@ systemctl --user daemon-reload
 systemctl --user enable --now t3-layerfs-worktree.service
 ```
 
-### 2. 初始化仓库
+### 3. Onboard repositories
+
+**Option A — Initialize a specific repository:**
 
 ```bash
 t3-lfs-worktree init \
@@ -47,19 +74,39 @@ t3-lfs-worktree init \
   --workspaces 64
 ```
 
-- `init` 会校验仓库、提升 host `--workspaces` 容量、创建/同步 LayerFS `main`、写入 `<git-common-dir>/info/exclude` 托管块，并在未跟踪时生成/合并仓库根目录 `t3.json`。
-- macOS 检测到 `Cargo.toml` 且未传 `--external-dirs` 时默认开启 `["target"]`；可用 `--external-dirs target,web/dist` 自定义或 `--external-dirs ""` 清空；重跑 `init` 保留既有配置。
-- 在 T3 项目设置 **Worktree layout** 中批准 `Create command` 与 `Remove command`。
+`init` validates the repo, raises host `--workspaces` capacity (deferring gracefully if mounts are active), initializes/syncs the LayerFS `main` branch, writes a managed exclude block in `.git/info/exclude`, and writes/merges a local untracked `t3.json` (excluded via `.git/info/exclude`).
 
-### 3. （可选）构建编译基线
+On macOS, repositories with a root `Cargo.toml` automatically default to `--external-dirs target`. Override with `--external-dirs target,web/dist` or disable with `--external-dirs ""`.
+
+**Option B — Enable zero-touch read-only T3 project discovery (optional):**
 
 ```bash
-t3-lfs-worktree baseline --repo /abs/path/to/repo configure --command "cargo check"
+t3-lfs-worktree auto-onboard enable --layerfs-bin /path/to/layerfs-runtime/bin/layerfs
+t3-lfs-worktree auto-onboard scan --json
+```
+
+`auto-onboard` reads T3's `statev2.sqlite` (`projection_projects`) strictly in read-only mode (`mode=ro`, `PRAGMA query_only=ON`, never writes to T3 DB and never touches legacy worktrees). During scans it only prepares hidden `t3.json` files; the LayerFS store and project are lazily initialized on the first `create` for that repo.
+
+### 4. Approve in T3 Code
+
+The first time you open a worktree thread for an initialized repository in T3 Code, approve the `worktreeLayout` commands (`t3-lfs-worktree create` / `t3-lfs-worktree remove`) in the project's **Worktree layout** settings. Subsequent threads mount transparently.
+
+### 5. (Optional) Warm a compile baseline
+
+```bash
+t3-lfs-worktree baseline --repo /abs/path/to/repo configure --command "cargo build --locked"
 t3-lfs-worktree baseline --repo /abs/path/to/repo build
 t3-lfs-worktree baseline --repo /abs/path/to/repo status
 ```
 
-## T3 Actions 模板 (`examples/t3.json`)
+On macOS, `auto-baseline` is enabled by default for initialized Cargo repos with `externalDirs: ["target"]` (disabled by default on Linux). It warms missing baselines and refreshes stale ones every 24h when `baseRef` advances, guarded by three host safety gates: free disk `>= 40 GiB`, 1-minute load average `<= 3.0`, and no active `cargo`/`rustc` processes.
+
+```bash
+t3-lfs-worktree auto-baseline status --json
+t3-lfs-worktree auto-baseline tick --dry-run --json
+```
+
+## T3 Actions Template (`examples/t3.json`)
 
 ```json
 {
@@ -94,55 +141,40 @@ t3-lfs-worktree baseline --repo /abs/path/to/repo status
 }
 ```
 
-## 命令一览
+## Command Reference
 
-| 命令 | 说明 |
+| Command | Description |
 | --- | --- |
-| `install [--copy] [--json]` | 安装 `~/.local/bin/t3-lfs-worktree` 及平台 LaunchAgent / systemd 用户服务文件 |
-| `init --project <store/project> [选项]` | 初始化或更新仓库配置、host `--workspaces`、LayerFS 主干、托管 exclude 与本地 `t3.json` |
-| `create [--json]` | 由 T3 `worktreeLayout.create` 调用，支持单仓与多仓计划、基线加速及失败自动回滚 |
-| `remove [--path PATH] [--keep-branch \| --discard-branch] [--json]` | 卸载工作区并清理 LayerFS Branch（默认 `--discard` + 删 Branch）、APFS 外置目录与 git admin |
-| `settle [--path PATH] [--json]` | 线程 settled 时执行一次 `workspace commit` 并记录 `lastSnapshotGitHead`（不卸载） |
-| `snapshot [--path PATH] [--json]` | 手动对当前工作区或任务根目录创建 LayerFS 快照 |
-| `sync [--repo PATH] [--force] [--json]` | 将 LayerFS `main` 同步到仓库 `baseRef` 最新提交 |
-| `history [--path PATH] [--limit N] [--json]` | 查看当前工作区 LayerFS 分支的快照历史 |
-| `restore --commit <id> [--path PATH] [--discard] [--json]` | 回到指定 LayerFS 快照（默认先做安全快照），并自动重写外置符号链接 |
-| `fork-snapshot --commit <id> --path <dest> [--source PATH] [--branch NAME] [--json]` | 从指定快照分叉出独立新工作区与独立 APFS 外置目录 |
-| `baseline [--repo PATH] [build\|configure\|status\|clear]` | 管理编译基线（macOS APFS `cp -cR` / Linux LayerFS Branch） |
-| `watch [--interval N]` | 常驻挂载巡检：崩溃重挂、HEAD 锚点核对恢复与外置符号链接修复 |
-| `status [--json]` | 只读汇总维护态、watch 进程、系统 FD 上限、仓库容量/格式/基线与各收据健康度 |
-| `doctor [--fix] [--json]` | 巡检并安全修复 host 容量、托管 exclude、丢失挂载、外置链接及实目录冲突安全迁移 |
-| `gc [--compact] [--json]` | 回收死收据、陈旧临时目录、孤儿 APFS 目录与陈旧 git admin；`--compact` 压缩 Store |
-| `upgrade --to <runtime-dir> [--json]` | 原子切换 LayerFS runtime：前置快照 → 卸载 → 等 daemon 停 → 备份 Store → `store upgrade` → 重挂（任步失败自动回退） |
-| `auto-onboard {status\|enable\|disable\|scan}` | 只读发现 T3 `statev2.sqlite` 新 git 仓并写入隐藏 `t3.json`，首次 `create` 时懒初始化（绝不写 T3 DB） |
-| `auto-baseline {status\|enable\|disable\|tick}` | macOS 上对开启 `externalDirs: ["target"]` 的 Cargo 仓低优先级自动预热与 24h 变更保鲜 APFS 基线 |
+| `install [--copy] [--json]` | Install `~/.local/bin/t3-lfs-worktree` and LaunchAgent / systemd user unit |
+| `init --project <store/project> [opts]` | Initialize or update repo config, host `--workspaces`, LayerFS `main`, excludes, and local `t3.json` |
+| `create [--json]` | Invoked by T3 `worktreeLayout.create`; supports single/multi-repo plans, baselines, and rollback |
+| `remove [--path PATH] [--keep-branch \| --discard-branch] [--json]` | Unmount worktree and clean up LayerFS branch (default `--discard` + delete), APFS external dirs, and git admin |
+| `settle [--path PATH] [--json]` | Snapshot mounted worktree(s) on thread settle and record `lastSnapshotGitHead` (no unmount) |
+| `snapshot [--path PATH] [--json]` | Take an explicit LayerFS snapshot of the current worktree or task root |
+| `sync [--repo PATH] [--force] [--json]` | Sync LayerFS `main` branch to the repository's `baseRef` commit |
+| `history [--path PATH] [--limit N] [--json]` | List LayerFS snapshot commits for a worktree |
+| `restore --commit <id> [--path PATH] [--discard] [--json]` | Restore a worktree to an earlier snapshot (takes a safety snapshot by default) |
+| `fork-snapshot --commit <id> --path <dest> [--source PATH] [--branch NAME] [--json]` | Fork a snapshot into a new independent worktree with isolated APFS external dirs |
+| `baseline [--repo PATH] [build\|configure\|status\|clear]` | Manage compile baselines (macOS APFS `cp -cR` / Linux LayerFS Branch) |
+| `watch [--interval N]` | Run background mount recovery, `HEAD` reconciliation, external symlink patrol, and automation scheduler |
+| `status [--json]` | Read-only summary of maintenance mode, `watch`, FD limits, repos, baselines, automation, and receipts |
+| `doctor [--fix] [--json]` | Audit and safely repair capacity, managed excludes, lost mounts, external links, and real-dir conflicts |
+| `gc [--compact] [--json]` | Clean dead receipts, stale tmp dirs, orphan APFS dirs, and stale git admins (`--compact` compacts stores) |
+| `upgrade --to <runtime-dir> [--json]` | Atomically upgrade LayerFS runtime & stores with pre-snapshots, backup, and rollback on failure |
+| `auto-onboard {status\|enable\|disable\|scan}` | Read-only discovery of new git repos in T3 `statev2.sqlite` + lazy `init` on first `create` |
+| `auto-baseline {status\|enable\|disable\|tick}` | macOS low-priority automatic APFS baseline warmup and 24h refresh with disk/load/process safety gates |
 
-### 自动发现与 macOS 自动基线
+Exit codes: `0` success, `1` error or LayerFS `Refusal`, `2` active maintenance lock (`MaintenanceActiveError`) or CLI usage error, `130` interrupted.
+
+## Running Tests
 
 ```bash
-# 开启只读 T3 新项目发现（默认关闭；支持 --t3-db/--layerfs-bin/--store/--exclude）
-t3-lfs-worktree auto-onboard enable --store t3
-t3-lfs-worktree auto-onboard scan --json
-
-# macOS 自动基线默认开启（Linux 默认关闭）；内置磁盘 >=40GiB、1m 负载 <=3.0、无活跃 cargo/rustc 三道闸门
-t3-lfs-worktree auto-baseline status --json
-t3-lfs-worktree auto-baseline tick --dry-run --json
+T3_LFS_STATE_DIR=$(mktemp -d) T3_LFS_EXTERNAL_DIRS_ROOT=$(mktemp -d) \
+  python3 -m unittest discover -s tests -v
 ```
 
-错误退出码：`0` 成功，`1` 一般错误或 `Refusal`，`2` 维护态拒绝（`MaintenanceActiveError`）或参数错误，`130` 中断。
+All tests run in isolated temporary directories and never touch `~/.local/`, `~/.layerfs*`, or `~/.t3/`.
 
-## 从 v1 升级切流
+## License
 
-v2 配置与收据读取向下兼容 v1 文件（自动忽略废弃字段，默认 `externalDirs=[]` 不影响现役挂载）。切流步骤：
-
-1. **停旧前快照**：使用现役旧脚本对所有在挂工作区跑一次 `t3-lfs-worktree snapshot`（保存未提交改动）。
-2. **停旧 `watch`**：
-   - macOS：`launchctl bootout gui/$(id -u)/com.jiangkoumo.t3-layerfs-worktree`
-   - Linux：`systemctl --user stop t3-layerfs-worktree.service`
-3. **安装 v2 并刷新服务单元**：
-   ```bash
-   ./bin/t3-lfs-worktree install
-   # Linux: systemctl --user daemon-reload && systemctl --user enable --now t3-layerfs-worktree.service
-   # macOS: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.jiangkoumo.t3-layerfs-worktree.plist
-   ```
-4. **验收巡检**：运行 `t3-lfs-worktree status` 与 `t3-lfs-worktree doctor` 确认全部既有挂载健康；如需在新 worktree 启用 APFS 外置构建目录或调整 `--workspaces 64`，对目标仓库重新执行一次 `t3-lfs-worktree init` 即可。
+[MIT](./LICENSE)
