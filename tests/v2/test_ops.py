@@ -865,6 +865,40 @@ class TestOpsV2(unittest.TestCase):
             res = ops_mod.upgrade_runtime(str(rt), paths=env.paths, lfs_factory=lambda _c: lfs, mounts_provider=lfs.mounts_provider, stop_timeout=2.0)
             self.assertEqual(Path(res["backups"][0]["storeDir"]), Path(lfs.home_path) / "stores" / "legstore")
 
+    def test_doctor_checks_linux_fuse_device_permissions_and_type(self) -> None:
+        with TempStateEnv() as env:
+            assert env.paths is not None
+            # 1. Missing device
+            missing = str(env.root / "no-such-fuse")
+            rep_missing = ops_mod.doctor_report(paths=env.paths, fuse_device_path=missing)
+            self.assertFalse(rep_missing["ok"])
+            self.assertTrue(any(i["code"] == "fuse_device_missing" for i in rep_missing["issues"]))
+
+            # 2. Regular file instead of char device
+            reg = env.root / "fake-fuse-file"
+            reg.write_text("", encoding="utf-8")
+            rep_invalid = ops_mod.doctor_report(paths=env.paths, fuse_device_path=str(reg))
+            self.assertFalse(rep_invalid["ok"])
+            self.assertTrue(any(i["code"] == "fuse_device_invalid" for i in rep_invalid["issues"]))
+
+            # 3. Char device with 0600 root:root (inaccessible to current user)
+            fake_stat = os.stat_result((stat.S_IFCHR | 0o600, 88, 5, 1, 0, 0, 0, 0, 0, 0))
+            with mock.patch.object(ops_mod.os, "stat", return_value=fake_stat), \
+                 mock.patch.object(ops_mod.os, "access", return_value=False):
+                rep_denied = ops_mod.doctor_report(paths=env.paths, fuse_device_path="/dev/fuse")
+            self.assertFalse(rep_denied["ok"])
+            fuse_issues = [i for i in rep_denied["issues"] if i["code"] == "fuse_device_inaccessible"]
+            self.assertEqual(len(fuse_issues), 1)
+            self.assertEqual(fuse_issues[0]["mode"], "0600")
+            self.assertIn("sudo chmod 0666 /dev/fuse", fuse_issues[0]["message"])
+
+            # 4. Char device with 0666 accessible -> healthy
+            fake_ok_stat = os.stat_result((stat.S_IFCHR | 0o666, 88, 5, 1, 0, 0, 0, 0, 0, 0))
+            with mock.patch.object(ops_mod.os, "stat", return_value=fake_ok_stat), \
+                 mock.patch.object(ops_mod.os, "access", return_value=True):
+                rep_ok = ops_mod.doctor_report(paths=env.paths, fuse_device_path="/dev/fuse")
+            self.assertTrue(rep_ok["ok"], rep_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

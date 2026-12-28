@@ -274,12 +274,41 @@ def _migrate_real_dir_conflict(cfg: dict[str, Any], check: ExternalLinkCheck, *,
         return True, f"migrated {link_path} -> {target_path} (warning: leftover staging backup {backup_path} could not be removed: {exc})"
     return True, f"migrated {link_path} -> {target_path}"
 
-def doctor_report(*, fix: bool = False, paths: Paths | None = None, lfs_factory: Callable[[dict[str, Any]], Any] = LayerFS, mounts_provider: MountsProvider | None = None) -> dict[str, Any]:
+def _check_linux_fuse_device(fuse_path: str = "/dev/fuse") -> dict[str, Any] | None:
+    """Verify Linux /dev/fuse exists as a char device and is readable+writable by the current user."""
+    try:
+        st = os.stat(fuse_path)
+    except FileNotFoundError:
+        return {"scope": "global", "code": "fuse_device_missing", "path": fuse_path, "message": f"{fuse_path} does not exist; Linux FUSE mounts require FUSE kernel support"}
+    except OSError as exc:
+        return {"scope": "global", "code": "fuse_device_inaccessible", "path": fuse_path, "message": f"cannot stat {fuse_path}: {exc}"}
+    if not stat.S_ISCHR(st.st_mode):
+        mode_str = f"{stat.S_IMODE(st.st_mode):04o}"
+        return {"scope": "global", "code": "fuse_device_invalid", "path": fuse_path, "mode": mode_str, "message": f"{fuse_path} is not a character device (mode {mode_str})"}
+    if not os.access(fuse_path, os.R_OK | os.W_OK):
+        mode_str = f"{stat.S_IMODE(st.st_mode):04o}"
+        return {
+            "scope": "global",
+            "code": "fuse_device_inaccessible",
+            "path": fuse_path,
+            "mode": mode_str,
+            "uid": st.st_uid,
+            "gid": st.st_gid,
+            "fixCommand": f"sudo chmod 0666 {fuse_path}",
+            "message": f"{fuse_path} is not readable/writable by uid {os.geteuid()} (mode {mode_str}, owner {st.st_uid}:{st.st_gid}); host FUSE mounts will fail with Permission denied (fix: `sudo chmod 0666 {fuse_path}` or `sudo udevadm trigger --name-match=fuse`)",
+        }
+    return None
+
+
+def doctor_report(*, fix: bool = False, paths: Paths | None = None, lfs_factory: Callable[[dict[str, Any]], Any] = LayerFS, mounts_provider: MountsProvider | None = None, fuse_device_path: str | None = None) -> dict[str, Any]:
     """Audit (and optionally repair) all configured repositories and worktree receipts."""
     rpaths = paths or Paths()
     init_logging(rpaths)
     if fix: require_no_maintenance(rpaths, "doctor --fix")
     issues, fixes, warnings = [], [], []
+    if is_linux() or fuse_device_path is not None:
+        if fuse_issue := _check_linux_fuse_device(fuse_device_path or "/dev/fuse"):
+            issues.append(fuse_issue)
     if not fix and maintenance_active(rpaths):
         warnings.append({"scope": "global", "code": "maintenance_active", "message": f"maintenance active (plan {(read_maintenance(rpaths) or {}).get('planId')})"})
     configs, config_by_repo, lfs_by_repo = _load_repo_maps(rpaths, lfs_factory)

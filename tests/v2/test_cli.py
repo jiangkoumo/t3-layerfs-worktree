@@ -178,6 +178,30 @@ class TestCliV2(unittest.TestCase):
                 proc = subprocess.run([str(BIN_PATH), removed], capture_output=True, text=True, env=base_env, timeout=15.0)
                 self.assertEqual(proc.returncode, 2, f"{removed} should exit 2, got {proc.returncode}")
 
+    def test_create_failure_logged_once_to_layout_log(self) -> None:
+        from t3_lfs_worktree import config as cfg_mod
+
+        with TempStateEnv() as env:
+            assert env.paths is not None
+            # 1. Early create failure before create_layout logs to layout.log
+            with mock.patch.object(cli_mod, "resolve_layout_plan", side_effect=Refusal(["workspace", "mount"], "Failed", "fusermount3: failed to open /dev/fuse: Permission denied")):
+                rc, _out, err = self._run_main(["create"])
+            self.assertEqual(rc, 1)
+            self.assertIn("Permission denied", err)
+            log_text = env.paths.log_file.read_text(encoding="utf-8")
+            self.assertEqual(log_text.count("failed to open /dev/fuse: Permission denied"), 1)
+
+            # 2. Error already marked _t3_lfs_logged by create_layout is not logged twice by CLI
+            pre_logged = Refusal(["workspace", "mount"], "Failed", "already logged mount failure")
+            setattr(pre_logged, "_t3_lfs_logged", True)
+            cfg_mod.init_logging(env.paths)
+            cfg_mod.log("error", f"create failed for /tmp/wt (branch feat/x): {pre_logged}")
+            with mock.patch.object(cli_mod, "resolve_layout_plan", side_effect=pre_logged):
+                rc2, _out2, _err2 = self._run_main(["create"])
+            self.assertEqual(rc2, 1)
+            log_text2 = env.paths.log_file.read_text(encoding="utf-8")
+            self.assertEqual(log_text2.count("already logged mount failure"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

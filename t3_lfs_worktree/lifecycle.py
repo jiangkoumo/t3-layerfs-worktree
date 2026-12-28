@@ -1003,6 +1003,7 @@ def create_layout(config: dict[str, Any], lfs: Any, root_input: str, branch: str
     base_commit = git_mod.resolve_commit(repo, config.get("baseRef") or "main")
     _git_tree_entries(repo, base_commit, reject_unsupported=True)
     home, paths, root_id = _require_identity(config, lfs), cfg_mod.config_paths(config), cfg_mod.path_id(root)
+    cfg_mod.init_logging(paths)
     receipt: dict[str, Any] | None = None
     flags = {"branchCreated": False, "gitBranchCreated": False, "gitAdminCreated": False, "externalDirsCreated": False}
 
@@ -1078,6 +1079,9 @@ def create_layout(config: dict[str, Any], lfs: Any, root_input: str, branch: str
             cfg_mod.log("create", f"mounted {workspace} ({lfs_branch}) at {root} on branch {branch_name}")
             return {"status": "mounted", "root": root, "branch": branch_name, "workspace": workspace, "lfsBranch": lfs_branch, "admin": admin, "externalLinks": ext_links, "branchCreated": flags["branchCreated"], "gitBranchCreated": flags["gitBranchCreated"], "gitAdminCreated": flags["gitAdminCreated"]}
         except BaseException as exc:
+            cfg_mod.log("error", f"create failed for {root} (branch {branch_name}): {exc}")
+            with contextlib.suppress(Exception):
+                setattr(exc, "_t3_lfs_logged", True)
             cleanup_create_failure(config, lfs, receipt, branch_created=flags["branchCreated"], git_branch_created=flags["gitBranchCreated"], git_admin_created=flags["gitAdminCreated"], external_dirs_created=flags["externalDirsCreated"], error=str(exc), mounts_provider=mounts_provider)
             raise
 

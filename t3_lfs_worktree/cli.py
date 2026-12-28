@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse, json, os, sys
 from typing import Any
 
+from . import config as _cfg_mod
 from .automation import (
     auto_baseline_status, auto_baseline_tick, auto_onboard_once, auto_onboard_status,
     configure_auto_baseline, configure_auto_onboard, lazy_init_for_create,
@@ -325,7 +326,16 @@ def _dispatch(args: argparse.Namespace) -> tuple[dict[str, Any] | None, int]:
     raise AppError(f"unknown subcommand: {cmd}")
 
 
-def _emit_error(exc: Exception, *, want_json: bool, code: int) -> int:
+_HOOK_LOG_SUBCOMMANDS = frozenset({"create", "remove", "settle"})
+
+
+def _emit_error(exc: Exception, *, want_json: bool, code: int, subcommand: str | None = None) -> int:
+    if not getattr(exc, "_t3_lfs_logged", False):
+        if _cfg_mod._log_paths is None and subcommand in _HOOK_LOG_SUBCOMMANDS:
+            _cfg_mod.init_logging()
+        if _cfg_mod._log_paths is not None:
+            label = f"{subcommand} failed" if subcommand else "command failed"
+            _cfg_mod.log("error", f"{label}: {exc}")
     if want_json:
         payload: dict[str, Any] = {"error": type(exc).__name__, "message": str(exc), "exitCode": code}
         if isinstance(exc, Refusal):
@@ -352,8 +362,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2) if want_json else _format_human(args.subcommand, result))
         return rc
     except MaintenanceActiveError as exc:
-        return _emit_error(exc, want_json=want_json, code=2)
+        return _emit_error(exc, want_json=want_json, code=2, subcommand=getattr(args, "subcommand", None))
     except AppError as exc:
-        return _emit_error(exc, want_json=want_json, code=1)
+        return _emit_error(exc, want_json=want_json, code=1, subcommand=getattr(args, "subcommand", None))
     except KeyboardInterrupt:
         return 130
